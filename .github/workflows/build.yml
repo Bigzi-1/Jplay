@@ -1,0 +1,130 @@
+name: Build APK
+
+# Works in two layouts, detected automatically:
+#   A) the extracted project is committed to the repo (gradlew at root or in a subfolder)
+#   B) a source .zip containing the project is committed (the zip is unpacked for you)
+# Optional: put the app name in a file called app-name.txt (repo root) to rename the app.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Locate project (unzip a source zip if needed)
+        run: |
+          set -e
+          find_proj() {
+            find "$1" -maxdepth 4 -name gradlew -not -path '*/node_modules/*' 2>/dev/null | head -n1
+          }
+          GW="$(find_proj .)"
+          if [ -z "$GW" ]; then
+            ZIP="$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | head -n1)"
+            if [ -z "$ZIP" ]; then
+              echo "::error::No gradlew and no .zip found in the repository. Upload the project zip or its extracted contents."
+              exit 1
+            fi
+            echo "Unpacking $ZIP"
+            mkdir -p _src && unzip -q -o "$ZIP" -d _src
+            GW="$(find_proj _src)"
+            if [ -z "$GW" ]; then
+              echo "::error::$ZIP does not contain a Gradle project (gradlew not found)."
+              exit 1
+            fi
+          fi
+          PROJECT_DIR="$(cd "$(dirname "$GW")" && pwd)"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found at: $PROJECT_DIR"
+          ls "$PROJECT_DIR"
+
+      - name: Apply app name (app-name.txt)
+        run: |
+          NAME_FILE="$(find . -maxdepth 2 -name app-name.txt -not -path './.git/*' | head -n1)"
+          if [ -n "$NAME_FILE" ]; then
+            NAME="$(head -n1 "$NAME_FILE" | tr -d '"\\\r')"
+            if [ -n "$NAME" ]; then
+              echo "Renaming app to: $NAME"
+              sed -i "s|^rootProject.name = .*|rootProject.name = \"$NAME\"|" "$PROJECT_DIR/settings.gradle"
+              grep -n '^rootProject.name' "$PROJECT_DIR/settings.gradle"
+            fi
+          fi
+
+      - name: Fetch TinySoundFont (git submodule is empty in zip downloads)
+        run: |
+          D="$PROJECT_DIR/app/src/main/cpp/mmapi_tsf/TinySoundFont"
+          if [ ! -f "$D/tsf.h" ]; then
+            rm -rf "$D"
+            git clone --depth 1 https://github.com/schellingb/TinySoundFont.git "$D"
+          fi
+          ls "$D" | head
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses and install NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;29.0.14206865" || echo "NDK will be installed by Gradle instead"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleOpenDebug --stacktrace
+
+      - name: Optional signed release APK (only if signing secrets exist)
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEYSTORE_PROPERTIES: ${{ secrets.KEYSTORE_PROPERTIES }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ -n "$SIGNING_KEY" ] && [ -n "$KEYSTORE_PROPERTIES" ]; then
+            printf '%s' "$SIGNING_KEY" | base64 -di > app/keystore.jks
+            printf '%s' "$KEYSTORE_PROPERTIES" | base64 -di > keystore.properties
+            ./gradlew assembleOpenRelease --stacktrace
+          else
+            echo "No signing secrets set - skipping release build (debug APK is enough to install)."
+          fi
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          find "$PROJECT_DIR/app/build/outputs/apk" -name '*.apk' -exec cp {} dist/ \;
+          ls -la dist
+          test -n "$(ls dist/*.apk 2>/dev/null)" || { echo "::error::No APK produced"; exit 1; }
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/*.apk
+
+      - name: Publish to GitHub Releases (tag "latest")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create latest dist/*.apk \
+            --title "Latest build" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7}" \
+            --target "$GITHUB_SHA" --prerelease
